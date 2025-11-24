@@ -8,11 +8,8 @@ dependencies = [
     "pillow",
 ]
 
-[tool.setuptools]
-py-modules = ["cli_join_img_from_html"]
-
 [project.scripts]
-join_img_html = "cli_join_img_from_html:join_img_html"
+join_img_html = "join_img_html.cli_join_img_from_html:join_img_html"
 
 [tool.uv]
 package = true
