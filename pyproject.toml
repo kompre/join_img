@@ -1,0 +1,18 @@
+[project]
+name = "join_img_html"
+version = "0.3"
+description = "Script that joins paired images in one image for easy import in LO writer"
+requires-python = ">=3.10"
+dependencies = [
+    "click",
+    "pillow",
+]
+
+[tool.setuptools]
+py-modules = ["cli_join_img_from_html"]
+
+[project.scripts]
+join_img_html = "cli_join_img_from_html:join_img_html"
+
+[tool.uv]
+package = true
