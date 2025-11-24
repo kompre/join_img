@@ -128,5 +128,5 @@ dmypy.json
 # Pyre type checker
 .pyre/
 
-# Claude Code
-.claude/
+# Claude Code (exclude settings but include docs)
+.claude/settings.local.json
