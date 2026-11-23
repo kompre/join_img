@@ -4,7 +4,15 @@ from PIL import Image
 import os, inspect
 import re
 import html
+import io
+import warnings
+from collections import Counter
+from pathlib import Path
+
 import click
+
+from .rtf import estrai_figure
+from .unisci import EMF_SUPPORTATO, apri_scala, nome_file, unisci
 
 # %% lettura immagini
 # si determina la directory dalla quale si avvia lo script
@@ -161,10 +169,8 @@ def join_img_html(source, destination, dir_name=None, keep_files=False):
         except AttributeError:
             didascalia = img[0].group(0)
 
-        # Pulizia dei caratteri illegali per salvataggio file
-        didascalia = re.sub(r'[\\/*?<>:"|]', "§",  didascalia)
-        # Rimozione punto alla fine della stringa (evita che il nome file abbia ..ext)
-        didascalia = re.sub(r"\.$", "", didascalia)
+        # Pulizia dei caratteri illegali per salvataggio file e rimozione del punto finale
+        didascalia = nome_file(didascalia)
 
         # apre le immagini in source e salva la lista dei file corrispondenti
         images = []
@@ -173,19 +179,11 @@ def join_img_html(source, destination, dir_name=None, keep_files=False):
                 img_path = os.path.join(source, i.group(0))
                 images.append(Image.open(img_path))
                 file_list.append(img_path)
-        
-        # dimensioni immagini
-        widths, heights = zip(*(i.size for i in images))
-        total_width = sum(widths)
-        max_height = max(heights)    
 
-        # creazione nuova immagine
-        new_im = Image.new('RGBA', (total_width, max_height))
-
-        x_offset = 0
+        new_im = unisci(images)
+        # chiude i file sorgente (le GIF restano aperte e su Windows non si potrebbero cancellare)
         for im in images:
-            new_im.paste(im, (x_offset,0)) 
-            x_offset += im.size[0]
+            im.close()
 
         # salvataggio dell'immagine
         new_path = os.path.join(save_path, f'{didascalia}.{save_ext}')
@@ -195,6 +193,144 @@ def join_img_html(source, destination, dir_name=None, keep_files=False):
     if not keep_files:
         for f in file_list:
             os.remove(f)
+
+
+@click.command()
+@click.argument('source', type=click.Path(exists=True, path_type=Path))
+@click.option('--destination', '-d', default=None, type=click.Path(file_okay=False, path_type=Path),
+              help="percorso di salvataggio (default: cartella dell'RTF)")
+@click.option('--dir_name', '-n', default=None,
+              help="sovrascrive il nome della cartella di salvataggio (default: nome dell'RTF)")
+@click.option('--dpi-scala', type=click.FloatRange(min=1), default=None,
+              help="risoluzione della scala colori EMF (default: alta quanto la vista)")
+@click.option('--elenco', is_flag=True, default=False,
+              help="stampa figure e didascalie senza scrivere file")
+@click.option('--emf-grezzo', is_flag=True, default=False,
+              help="salva anche la scala EMF originale accanto all'immagine (<nome>.scala.emf)")
+def join_img_rtf(source, destination, dir_name, dpi_scala, elenco, emf_grezzo):
+    """
+    Estrae le figure da una relazione RTF di SismiCAD e unisce vista e scala colori in un PNG.
+
+    SOURCE è un file RTF o una cartella: se la cartella contiene più RTF si sceglie da un menu
+    quale elaborare (oppure "all": tutti, una cartella per file).
+
+    Ogni figura è salvata in <DESTINAZIONE>/<NOME>/<didascalia>.png. Le didascalie ripetute
+    prendono il suffisso " (2)", " (3)"...; le figure senza didascalia si chiamano figura_<n>.
+    L'RTF non viene modificato né cancellato.
+    """
+    if source.is_dir():
+        file_rtf = _scegli_rtf(source)
+    else:
+        file_rtf = [source]
+
+    if len(file_rtf) > 1 and dir_name:
+        click.echo("avviso: -n/--dir_name ignorato con più file: ogni RTF va nella cartella col suo nome",
+                   err=True)
+        dir_name = None
+
+    for k, rtf in enumerate(file_rtf):
+        if len(file_rtf) > 1:
+            click.echo(("\n" if k else "") + f"=== {rtf.name}")
+        _elabora_rtf(rtf, destination, dir_name, dpi_scala, elenco, emf_grezzo)
+
+
+def _scegli_rtf(cartella: Path) -> list[Path]:
+    """RTF della cartella da elaborare: quello unico, oppure la scelta dell'utente da menu."""
+    trovati = sorted((p for p in cartella.iterdir() if p.is_file() and p.suffix.lower() == ".rtf"),
+                     key=lambda p: p.name.casefold())
+    if not trovati:
+        raise click.UsageError(f"nessun file RTF in {cartella}")
+    if len(trovati) == 1:
+        return trovati
+
+    click.echo(f"Più file RTF in {cartella}:")
+    for n, p in enumerate(trovati, start=1):
+        click.echo(f"  {n}) {p.name}")
+    n_all = len(trovati) + 1
+    click.echo(f"  {n_all}) all (tutti, una cartella per file)")
+
+    while True:
+        scelta = click.prompt(f"Scelta [1-{n_all}, all]", type=str).strip().casefold()
+        if scelta in ("all", str(n_all)):
+            return trovati
+        if scelta.isdigit() and 1 <= int(scelta) <= len(trovati):
+            return [trovati[int(scelta) - 1]]
+        click.echo(f"Scelta non valida: indicare un numero da 1 a {n_all} oppure 'all'", err=True)
+
+
+def _elabora_rtf(source: Path, destination, dir_name, dpi_scala, elenco, emf_grezzo):
+    with warnings.catch_warnings(record=True) as avvisi:
+        warnings.simplefilter("always")
+        figure = estrai_figure(source)
+    # avvisi uguali raggruppati (una relazione completa può averne migliaia)
+    for messaggio, volte in Counter(str(a.message) for a in avvisi).items():
+        click.echo(f"avviso: {messaggio}" + (f" (x{volte})" if volte > 1 else ""), err=True)
+
+    if not figure:
+        click.echo("Nessuna figura nel file RTF")
+        return
+
+    # nomi dei file: didascalia ripulita, suffisso per i duplicati (confronto senza maiuscole: Windows)
+    nomi = []
+    usati: set[str] = set()
+    ripetute = []
+    for n, fig in enumerate(figure, start=1):
+        base = nome_file(fig.didascalia) if fig.didascalia else f"figura_{n}"
+        nome, k = base, 1
+        while nome.casefold() in usati:
+            k += 1
+            nome = f"{base} ({k})"
+        if k > 1:
+            ripetute.append((fig.didascalia, nome))
+        usati.add(nome.casefold())
+        nomi.append(nome)
+
+    if elenco:
+        for n, (fig, nome) in enumerate(zip(figure, nomi), start=1):
+            scala = f" + scala {fig.formato_scala}" if fig.scala else ""
+            click.echo(f"{n:3d}. [{fig.formato_vista}{scala}] {fig.didascalia or '(senza didascalia)'}"
+                       f"  ->  {nome}.png")
+        _riepilogo(figure, ripetute)
+        return
+
+    if destination is None:
+        destination = source.parent
+    cartella = destination / (dir_name or source.stem)
+    cartella.mkdir(parents=True, exist_ok=True)
+
+    if not EMF_SUPPORTATO and any(f.scala for f in figure):
+        click.echo("avviso: la resa delle scale EMF è possibile solo su Windows: "
+                   "si salvano le sole viste" + (" e gli EMF originali" if emf_grezzo else
+                                                 " (usare --emf-grezzo per salvare anche gli EMF)"),
+                   err=True)
+
+    for fig, nome in zip(figure, nomi):
+        vista = Image.open(io.BytesIO(fig.vista))
+        immagini = [vista]
+        if fig.scala and EMF_SUPPORTATO:
+            try:
+                immagini.append(apri_scala(fig.scala, altezza=vista.height, dpi=dpi_scala))
+            except Exception as e:  # EMF non leggibile: si salva la vista da sola
+                click.echo(f"avviso: scala di '{nome}' non leggibile ({e}): salvata la sola vista", err=True)
+        percorso = cartella / f"{nome}.{save_ext}"
+        unisci(immagini, sfondo=(255, 255, 255)).save(percorso)
+        click.echo(str(percorso))
+        if fig.scala and emf_grezzo:
+            (cartella / f"{nome}.scala.{fig.formato_scala}").write_bytes(fig.scala)
+
+    for didascalia, nome in ripetute:
+        click.echo(f"avviso: didascalia ripetuta '{didascalia}' salvata come '{nome}.{save_ext}'", err=True)
+    _riepilogo(figure, ripetute)
+
+
+def _riepilogo(figure, ripetute):
+    con_scala = sum(1 for f in figure if f.scala)
+    senza_didascalia = sum(1 for f in figure if not f.didascalia)
+    testo = f"{len(figure)} figure, {con_scala} con scala, {len(ripetute)} didascalie ripetute"
+    if senza_didascalia:
+        testo += f", {senza_didascalia} senza didascalia"
+    click.echo(testo)
+
 
 #%% DEBUG
 if __name__ == '__main__':
