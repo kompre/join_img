@@ -1,6 +1,6 @@
 [project]
 name = "join_img_html"
-version = "0.3"
+version = "0.4"
 description = "Script that joins paired images in one image for easy import in LO writer"
 requires-python = ">=3.10"
 dependencies = [
