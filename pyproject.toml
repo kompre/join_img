@@ -10,6 +10,12 @@ dependencies = [
 
 [project.scripts]
 join_img_html = "join_img_html.main:join_img_html"
+join_img_rtf = "join_img_html.main:join_img_rtf"
 
 [tool.uv]
 package = true
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
